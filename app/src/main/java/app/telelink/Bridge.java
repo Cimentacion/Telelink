@@ -124,8 +124,8 @@ final class Bridge {
     private static final ExecutorService POOL = Executors.newCachedThreadPool();
     private static ServerSocket server;
 
-    // Descarga por adelantado de la lista HLS que la tele reproduce ahora en modo puente.
-    private static Prefetch current;
+    // Descarga por adelantado de cada lista HLS del modo puente (vídeo, audio...), por dirección.
+    private static final Map<String, Prefetch> GROUPS = new HashMap<>();
 
     static final AtomicInteger hits = new AtomicInteger();
     static volatile String lastError = "";
@@ -163,13 +163,30 @@ final class Bridge {
         ITEMS.clear();
         KEYS.clear();
         cancelPreloads();
-        replaceGroup(null);
+        closeGroups();
     }
 
-    /** Deja group como única descarga por adelantado del modo puente y cierra la anterior. */
-    private static synchronized void replaceGroup(Prefetch group) {
-        if (current != null) current.close();
-        current = group;
+    /** Cierra las descargas por adelantado del modo puente y libera su memoria. */
+    static void closeGroups() {
+        synchronized (GROUPS) {
+            for (Prefetch g : GROUPS.values()) g.close();
+            GROUPS.clear();
+        }
+    }
+
+    /**
+     * La descarga por adelantado de la lista url. Si la tele vuelve a pedir la misma lista con
+     * los mismos trozos, se reaprovecha la que ya hay y lo ya bajado.
+     */
+    private static Prefetch groupFor(Item it, String url, List<String> segUrls) {
+        synchronized (GROUPS) {
+            Prefetch g = GROUPS.get(url);
+            if (g != null && g.urls().equals(segUrls)) return g;
+            if (g != null) g.close();
+            g = new Prefetch(it, segUrls);
+            GROUPS.put(url, g);
+            return g;
+        }
     }
 
     static String register(String url, Map<String, String> headers) {
@@ -178,7 +195,7 @@ final class Bridge {
         it.headers = headers;
         String id = Integer.toString(NEXT.getAndIncrement(), 36);
         ITEMS.put(id, it);
-        replaceGroup(null);
+        closeGroups();
         hits.set(0);
         lastError = "";
         return id;
@@ -380,7 +397,9 @@ final class Bridge {
     private static void serveProxy(Item it, String base, String range, OutputStream out, boolean headOnly)
             throws IOException {
         Prefetch group = it.group;
-        if (group != null && range == null && !headOnly && serveBuffered(group, it.index, out)) return;
+        // "bytes=0-" pide el trozo entero, igual que sin Range.
+        boolean whole = range == null || range.trim().equals("bytes=0-");
+        if (group != null && whole && !headOnly && serveBuffered(group, it.index, out)) return;
         HttpURLConnection up = open(it, it.url, range);
         try {
             int code = up.getResponseCode();
@@ -460,7 +479,7 @@ final class Bridge {
             lastError = String.valueOf(e.getMessage());
             return false;
         }
-        if (p == null) return false;
+        if (p == null || p.data == null) return false;
         String h = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: " + mediaType(p.type, p.path.toLowerCase(Locale.US)) + "\r\n"
                 + "Content-Length: " + p.data.length + "\r\n"
@@ -488,8 +507,10 @@ final class Bridge {
 
     /** Reescribe una lista HLS para que todas sus direcciones pasen por el puente. */
     private static String rewrite(Item it, String text, String selfUrl, String base) throws IOException {
-        // En una lista de trozos (no de calidades), cada línea sin # es un trozo del vídeo.
-        List<String> segIds = text.contains("#EXTINF") ? new ArrayList<>() : null;
+        // En una lista de trozos (no de calidades), cada línea sin # es un trozo del vídeo. Las
+        // listas por rangos de bytes no se adelantan: cada línea sería el archivo entero.
+        List<String> segIds = text.contains("#EXTINF") && !text.contains("#EXT-X-BYTERANGE")
+                ? new ArrayList<>() : null;
         List<String> segUrls = new ArrayList<>();
         StringBuilder sb = new StringBuilder();
         Pattern uri = Pattern.compile("URI=\"([^\"]+)\"");
@@ -512,16 +533,22 @@ final class Bridge {
                 sb.append(childUrl(it, base, abs, segIds)).append('\n');
             }
         }
-        if (segIds != null && !segIds.isEmpty()) {
-            Prefetch group = new Prefetch(it, segUrls);
+        if (segIds != null && !segIds.isEmpty() && !subtitles(segUrls.get(0))) {
+            Prefetch group = groupFor(it, selfUrl, segUrls);
             for (int i = 0; i < segIds.size(); i++) {
                 Item seg = ITEMS.get(segIds.get(i));
                 seg.index = i;
                 seg.group = group;
             }
-            replaceGroup(group);
         }
         return sb.toString();
+    }
+
+    private static boolean subtitles(String url) {
+        String p = url.toLowerCase(Locale.US);
+        int q = p.indexOf('?');
+        if (q >= 0) p = p.substring(0, q);
+        return p.endsWith(".vtt") || p.endsWith(".webvtt") || p.endsWith(".srt");
     }
 
     // ---------- Precarga: el móvil guarda el vídeo y la tele lo lee del móvil ----------
@@ -883,6 +910,8 @@ final class Bridge {
         double acc = 0;
         while (first < segs.size() && acc + segs.get(first).dur <= from) acc += segs.get(first++).dur;
 
+        // Si Automático pasó del modo puente a este, su descarga por adelantado ya sobra.
+        closeGroups();
         List<String> urls = new ArrayList<>();
         for (Seg s : segs) urls.add(s.url);
         Prefetch ahead = new Prefetch(it, urls);
@@ -891,24 +920,38 @@ final class Bridge {
                 Seg s = segs.get(i);
                 Prefetch.Piece p = ahead.take(i);
                 if (p == null) return;
-                InputStream in = new ByteArrayInputStream(p.data);
-                if (s.keyUrl != null) {
-                    byte[] key = KEYS.get(s.keyUrl);
-                    if (key == null) {
-                        HttpURLConnection kc = open(it, s.keyUrl, null);
-                        key = readAll(kc.getInputStream());
-                        KEYS.put(s.keyUrl, key);
-                    }
-                    try {
-                        Cipher ci = Cipher.getInstance("AES/CBC/PKCS5Padding");
-                        ci.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(s.iv));
-                        in = new CipherInputStream(in, ci);
-                    } catch (Exception e) {
-                        throw new IOException("no se pudo descifrar el vídeo");
-                    }
+                HttpURLConnection big = null;
+                InputStream in;
+                if (p.data != null) {
+                    in = new ByteArrayInputStream(p.data);
+                } else {
+                    // Trozo demasiado grande para guardarlo: se pide otra vez y se pasa tal cual llega.
+                    big = open(it, s.url, null);
+                    int code = big.getResponseCode();
+                    if (code >= 400) throw new IOException("La web respondió HTTP " + code + " en un trozo del vídeo");
+                    in = big.getInputStream();
                 }
-                copy(in, out);
-                out.flush();
+                try {
+                    if (s.keyUrl != null) {
+                        byte[] key = KEYS.get(s.keyUrl);
+                        if (key == null) {
+                            HttpURLConnection kc = open(it, s.keyUrl, null);
+                            key = readAll(kc.getInputStream());
+                            KEYS.put(s.keyUrl, key);
+                        }
+                        try {
+                            Cipher ci = Cipher.getInstance("AES/CBC/PKCS5Padding");
+                            ci.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(s.iv));
+                            in = new CipherInputStream(in, ci);
+                        } catch (Exception e) {
+                            throw new IOException("no se pudo descifrar el vídeo");
+                        }
+                    }
+                    copy(in, out);
+                    out.flush();
+                } finally {
+                    if (big != null) big.disconnect();
+                }
             }
         } finally {
             ahead.close();

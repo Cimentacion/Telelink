@@ -3,15 +3,18 @@ package app.telelink;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -22,6 +25,7 @@ import java.util.concurrent.TimeoutException;
  */
 final class Prefetch {
 
+    /** Un trozo bajado. data es null si el trozo pasa de PIECE_MAX y hay que pedirlo sin guardar. */
     static final class Piece {
         final byte[] data;
         final String type;
@@ -37,13 +41,20 @@ final class Prefetch {
     /** Descargas simultáneas a la web. */
     private static final int PARALLEL = 3;
 
-    /** Memoria máxima del colchón: con trozos de 6 MB son unos 8 trozos por delante. */
+    /** Memoria máxima del colchón, contada con el trozo más grande visto. */
     private static final long BUDGET = 48L * 1024 * 1024;
 
-    private static final int MIN_AHEAD = 2;
-    private static final int MAX_AHEAD = 30;
+    /** Un trozo mayor no se guarda en memoria (listas por rangos de bytes, trozos enormes). */
+    static final int PIECE_MAX = 12 * 1024 * 1024;
+
+    private static final int MAX_AHEAD = 6;
     private static final int TRIES = 3;
-    private static final long WAIT_MS = 45000;
+
+    /**
+     * Tope de seguridad por trozo. Los parones los detecta antes la conexión, que corta tras 25 s
+     * sin recibir datos.
+     */
+    private static final long WAIT_MS = 10 * 60 * 1000L;
 
     private final Bridge.Item item;
     private final List<String> urls;
@@ -53,8 +64,7 @@ final class Prefetch {
         return t;
     });
     private final Map<Integer, Future<Piece>> pending = new HashMap<>();
-    private long seenBytes;
-    private int seenCount;
+    private long maxSeen;
     private volatile boolean closed;
 
     Prefetch(Bridge.Item item, List<String> urls) {
@@ -62,12 +72,8 @@ final class Prefetch {
         this.urls = urls;
     }
 
-    int size() {
-        return urls.size();
-    }
-
-    boolean closed() {
-        return closed;
+    List<String> urls() {
+        return urls;
     }
 
     /**
@@ -83,24 +89,17 @@ final class Prefetch {
             window(i + 1);
         }
         if (f == null) throw new IOException("trozo " + i + " fuera de la lista");
-        Piece p;
         try {
-            p = f.get(WAIT_MS, TimeUnit.MILLISECONDS);
+            return f.get(WAIT_MS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             f.cancel(true);
             throw new IOException("La web tarda demasiado en entregar un trozo del vídeo");
         } catch (ExecutionException e) {
             Throwable c = e.getCause();
             throw c instanceof IOException ? (IOException) c : new IOException(String.valueOf(c));
-        } catch (InterruptedException | java.util.concurrent.CancellationException e) {
+        } catch (InterruptedException | CancellationException e) {
             return null;
         }
-        synchronized (this) {
-            seenBytes += p.data.length;
-            seenCount++;
-            window(i + 1);
-        }
-        return p;
     }
 
     synchronized void close() {
@@ -110,11 +109,10 @@ final class Prefetch {
         pool.shutdownNow();
     }
 
-    /** Cuántos trozos caben por delante sin pasar de BUDGET, según lo que pesan los ya bajados. */
+    /** Cuántos trozos caben por delante sin pasar de BUDGET. */
     private int ahead() {
-        if (seenCount == 0) return PARALLEL;
-        long avg = Math.max(1, seenBytes / seenCount);
-        return (int) Math.max(MIN_AHEAD, Math.min(MAX_AHEAD, BUDGET / avg));
+        if (maxSeen == 0) return PARALLEL;
+        return (int) Math.max(1, Math.min(MAX_AHEAD, BUDGET / maxSeen));
     }
 
     /**
@@ -122,6 +120,7 @@ final class Prefetch {
      * tras un salto de la tele.
      */
     private void window(int from) {
+        if (closed) return;
         int end = Math.min(urls.size(), from + ahead());
         Iterator<Map.Entry<Integer, Future<Piece>>> e = pending.entrySet().iterator();
         while (e.hasNext()) {
@@ -134,7 +133,11 @@ final class Prefetch {
         for (int k = Math.max(0, from); k < end; k++) {
             if (pending.containsKey(k)) continue;
             final String url = urls.get(k);
-            pending.put(k, pool.submit(() -> fetch(url)));
+            try {
+                pending.put(k, pool.submit(() -> fetch(url)));
+            } catch (RejectedExecutionException closedMeanwhile) {
+                return;
+            }
         }
     }
 
@@ -142,15 +145,19 @@ final class Prefetch {
         // Un corte de red se reintenta; un error HTTP de la web, no.
         IOException last = null;
         int code = 0;
-        for (int t = 0; t < TRIES && !closed && code < 400; t++) {
+        for (int t = 0; t < TRIES && code < 400; t++) {
+            if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
             HttpURLConnection c = Bridge.open(item, url, null);
             try {
                 code = c.getResponseCode();
                 if (code < 400) {
-                    byte[] data = readAll(c.getInputStream());
                     String path = c.getURL().getPath() == null ? "" : c.getURL().getPath();
+                    byte[] data = readCapped(c.getInputStream(), c.getContentLengthLong());
+                    if (data != null) seen(data.length);
                     return new Piece(data, c.getContentType(), path);
                 }
+            } catch (InterruptedIOException e) {
+                throw e;
             } catch (IOException e) {
                 last = e;
             } finally {
@@ -161,13 +168,20 @@ final class Prefetch {
         throw last != null ? last : new IOException("descarga cancelada");
     }
 
-    private byte[] readAll(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(1 << 20);
+    private synchronized void seen(long bytes) {
+        if (bytes > maxSeen) maxSeen = bytes;
+    }
+
+    /** Lee el trozo entero, o devuelve null si pasa de PIECE_MAX. Para si se cancela. */
+    private byte[] readCapped(InputStream in, long length) throws IOException {
+        if (length > PIECE_MAX) return null;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(length > 0 ? (int) length : 1 << 20);
         byte[] buf = new byte[65536];
         int r;
         try (InputStream s = in) {
             while ((r = s.read(buf)) > 0) {
-                if (closed) throw new IOException("descarga cancelada");
+                if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                if (out.size() + r > PIECE_MAX) return null;
                 out.write(buf, 0, r);
             }
         }
