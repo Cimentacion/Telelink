@@ -4,6 +4,7 @@ import android.webkit.CookieManager;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -46,6 +47,10 @@ final class Bridge {
         String url;
         Map<String, String> headers;
         boolean low; // en listas con varias calidades, coger una baja en vez de la mejor
+
+        // Trozo de una lista HLS del modo puente: se sirve desde la descarga por adelantado.
+        volatile Prefetch group;
+        int index;
     }
 
     /** Lo que pesa o dura un vídeo detectado, para distinguir el bueno de los anuncios. */
@@ -119,6 +124,9 @@ final class Bridge {
     private static final ExecutorService POOL = Executors.newCachedThreadPool();
     private static ServerSocket server;
 
+    // Descarga por adelantado de la lista HLS que la tele reproduce ahora en modo puente.
+    private static Prefetch current;
+
     static final AtomicInteger hits = new AtomicInteger();
     static volatile String lastError = "";
 
@@ -155,6 +163,13 @@ final class Bridge {
         ITEMS.clear();
         KEYS.clear();
         cancelPreloads();
+        replaceGroup(null);
+    }
+
+    /** Deja group como única descarga por adelantado del modo puente y cierra la anterior. */
+    private static synchronized void replaceGroup(Prefetch group) {
+        if (current != null) current.close();
+        current = group;
     }
 
     static String register(String url, Map<String, String> headers) {
@@ -163,6 +178,7 @@ final class Bridge {
         it.headers = headers;
         String id = Integer.toString(NEXT.getAndIncrement(), 36);
         ITEMS.put(id, it);
+        replaceGroup(null);
         hits.set(0);
         lastError = "";
         return id;
@@ -204,7 +220,7 @@ final class Bridge {
 
     // ---------- Peticiones a la web ----------
 
-    private static HttpURLConnection open(Item it, String url, String range) throws IOException {
+    static HttpURLConnection open(Item it, String url, String range) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(12000);
         c.setReadTimeout(25000);
@@ -363,6 +379,8 @@ final class Bridge {
 
     private static void serveProxy(Item it, String base, String range, OutputStream out, boolean headOnly)
             throws IOException {
+        Prefetch group = it.group;
+        if (group != null && range == null && !headOnly && serveBuffered(group, it.index, out)) return;
         HttpURLConnection up = open(it, it.url, range);
         try {
             int code = up.getResponseCode();
@@ -400,11 +418,7 @@ final class Bridge {
                 return;
             }
 
-            if (type == null || type.startsWith("text/") || type.contains("octet-stream")
-                    || type.startsWith("image/")) {
-                // Muchos hosts disfrazan los trozos de vídeo como imágenes o binarios.
-                type = path.endsWith(".mp4") ? "video/mp4" : path.endsWith(".key") ? "application/octet-stream" : "video/mp2t";
-            }
+            type = mediaType(type, path);
             h.append("HTTP/1.1 ").append(code == 206 ? "206 Partial Content" : "200 OK").append("\r\n")
                     .append("Content-Type: ").append(type).append("\r\n");
             long len = up.getContentLengthLong();
@@ -426,21 +440,57 @@ final class Bridge {
         }
     }
 
+    /** Muchos hosts disfrazan los trozos de vídeo como imágenes o binarios. */
+    private static String mediaType(String type, String path) {
+        if (type == null || type.startsWith("text/") || type.contains("octet-stream") || type.startsWith("image/")) {
+            return path.endsWith(".mp4") ? "video/mp4" : path.endsWith(".key") ? "application/octet-stream" : "video/mp2t";
+        }
+        return type;
+    }
+
+    /**
+     * Sirve el trozo index desde la descarga por adelantado. Devuelve false si esa descarga ya
+     * se cerró, y entonces el trozo se pide directamente a la web.
+     */
+    private static boolean serveBuffered(Prefetch group, int index, OutputStream out) throws IOException {
+        Prefetch.Piece p;
+        try {
+            p = group.take(index);
+        } catch (IOException e) {
+            lastError = String.valueOf(e.getMessage());
+            return false;
+        }
+        if (p == null) return false;
+        String h = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: " + mediaType(p.type, p.path.toLowerCase(Locale.US)) + "\r\n"
+                + "Content-Length: " + p.data.length + "\r\n"
+                + "transferMode.dlna.org: Streaming\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(h.getBytes(StandardCharsets.US_ASCII));
+        out.write(p.data);
+        return true;
+    }
+
     private static String resolve(String base, String ref) throws IOException {
         return new URL(new URL(base), ref.trim()).toString();
     }
 
-    private static String childUrl(Item parent, String base, String abs) {
+    private static String childUrl(Item parent, String base, String abs, List<String> segIds) {
         String p = abs.toLowerCase(Locale.US);
         int q = p.indexOf('?');
         if (q >= 0) p = p.substring(0, q);
         String name = p.endsWith(".m3u8") ? "index.m3u8" : p.endsWith(".key") ? "k.key"
                 : p.endsWith(".mp4") || p.endsWith(".m4s") ? "seg.mp4" : "seg.ts";
-        return base + "/p/" + child(parent, abs) + "/" + name;
+        String id = child(parent, abs);
+        if (segIds != null) segIds.add(id);
+        return base + "/p/" + id + "/" + name;
     }
 
     /** Reescribe una lista HLS para que todas sus direcciones pasen por el puente. */
     private static String rewrite(Item it, String text, String selfUrl, String base) throws IOException {
+        // En una lista de trozos (no de calidades), cada línea sin # es un trozo del vídeo.
+        List<String> segIds = text.contains("#EXTINF") ? new ArrayList<>() : null;
+        List<String> segUrls = new ArrayList<>();
         StringBuilder sb = new StringBuilder();
         Pattern uri = Pattern.compile("URI=\"([^\"]+)\"");
         for (String raw : text.split("\n")) {
@@ -451,14 +501,25 @@ final class Bridge {
                 Matcher m = uri.matcher(line);
                 StringBuffer out = new StringBuffer();
                 while (m.find()) {
-                    String rep = "URI=\"" + childUrl(it, base, resolve(selfUrl, m.group(1))) + "\"";
+                    String rep = "URI=\"" + childUrl(it, base, resolve(selfUrl, m.group(1)), null) + "\"";
                     m.appendReplacement(out, Matcher.quoteReplacement(rep));
                 }
                 m.appendTail(out);
                 sb.append(out).append('\n');
             } else {
-                sb.append(childUrl(it, base, resolve(selfUrl, line))).append('\n');
+                String abs = resolve(selfUrl, line);
+                if (segIds != null) segUrls.add(abs);
+                sb.append(childUrl(it, base, abs, segIds)).append('\n');
             }
+        }
+        if (segIds != null && !segIds.isEmpty()) {
+            Prefetch group = new Prefetch(it, segUrls);
+            for (int i = 0; i < segIds.size(); i++) {
+                Item seg = ITEMS.get(segIds.get(i));
+                seg.index = i;
+                seg.group = group;
+            }
+            replaceGroup(group);
         }
         return sb.toString();
     }
@@ -817,19 +878,20 @@ final class Bridge {
         out.flush();
         if (headOnly) return;
 
+        // Salta los trozos anteriores al punto de inicio pedido.
+        int first = 0;
         double acc = 0;
-        for (Seg s : segs) {
-            // Salta los trozos anteriores al punto de inicio pedido.
-            if (acc + s.dur <= from) {
-                acc += s.dur;
-                continue;
-            }
-            acc += s.dur;
-            HttpURLConnection c = open(it, s.url, null);
-            try {
-                int code = c.getResponseCode();
-                if (code >= 400) throw new IOException("La web respondió HTTP " + code + " en un trozo del vídeo");
-                InputStream in = c.getInputStream();
+        while (first < segs.size() && acc + segs.get(first).dur <= from) acc += segs.get(first++).dur;
+
+        List<String> urls = new ArrayList<>();
+        for (Seg s : segs) urls.add(s.url);
+        Prefetch ahead = new Prefetch(it, urls);
+        try {
+            for (int i = first; i < segs.size(); i++) {
+                Seg s = segs.get(i);
+                Prefetch.Piece p = ahead.take(i);
+                if (p == null) return;
+                InputStream in = new ByteArrayInputStream(p.data);
                 if (s.keyUrl != null) {
                     byte[] key = KEYS.get(s.keyUrl);
                     if (key == null) {
@@ -847,9 +909,9 @@ final class Bridge {
                 }
                 copy(in, out);
                 out.flush();
-            } finally {
-                c.disconnect();
             }
+        } finally {
+            ahead.close();
         }
     }
 }
