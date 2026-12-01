@@ -1491,6 +1491,7 @@ public class MainActivity extends Activity {
                 Bridge.Info known = infos.get(url);
                 if (known != null) ses.duration = known.secs;
                 if (mode == DIRECT) {
+                    Dlna.subtitleUrl = null; // en Directo el móvil no sirve nada, tampoco subtítulos
                     Dlna.play(MainActivity.this, target, url, title, null, false);
                     ses.how = "directo";
                 } else {
@@ -1511,6 +1512,7 @@ public class MainActivity extends Activity {
                                 + "Recarga la página, dale al play otra vez y vuelve a enviarlo.");
                     }
                     String base = "http://" + ip + ":" + port;
+                    Dlna.subtitleUrl = Bridge.subtitleUrl(base);
                     ses.id = id;
                     ses.base = base;
                     if (mode == PRELOAD) {
@@ -1691,6 +1693,81 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------- Subtítulos ----------
+
+    private static final int PICK_SUBS = 72;
+    private String subsName; // nombre del archivo cargado, o null
+
+    private void pickSubs() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*"); // los .srt no tienen un tipo fijo: se dejan ver todos los archivos
+            startActivityForResult(i, PICK_SUBS);
+        } catch (Exception e) {
+            toast("Este móvil no tiene selector de archivos");
+        }
+    }
+
+    private void clearSubs() {
+        Bridge.subtitle = null;
+        Dlna.subtitleUrl = null;
+        subsName = null;
+        toast("Subtítulos quitados. Valdrá a partir del próximo envío.");
+    }
+
+    private void loadSubs(Uri uri) {
+        String name = null;
+        try (android.database.Cursor c = getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("No se puede abrir el archivo");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                if (out.size() > 5 * 1024 * 1024) {
+                    throw new IOException("El archivo es demasiado grande para ser de subtítulos");
+                }
+            }
+            Bridge.subtitle = Subs.toSrt(out.toByteArray(), name);
+            subsName = name == null ? "subtítulos" : name;
+        } catch (Exception e) {
+            new AlertDialog.Builder(this)
+                    .setTitle("No se han podido cargar")
+                    .setMessage(String.valueOf(e.getMessage()))
+                    .setPositiveButton("Cerrar", null)
+                    .show();
+            return;
+        }
+        // La tele solo recibe los subtítulos al empezar un vídeo: si hay uno puesto, se reenvía.
+        final Session ses = session;
+        if (ses == null || ses.src == null || sending) {
+            toast("Subtítulos cargados: se usarán en el próximo envío");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Subtítulos cargados")
+                .setMessage("La tele solo los coge al empezar un vídeo. ¿Reenviar ahora el que está puesto, "
+                        + "desde donde va?")
+                .setPositiveButton("Reenviar", (d, w) -> control(tvd -> {
+                    int pos = 0;
+                    try {
+                        pos = Dlna.position(MainActivity.this, tvd) + ses.offset;
+                    } catch (Exception ignored) {
+                    }
+                    final int at = pos;
+                    ui.post(() -> send(ses.src, AUTO, at));
+                    return null;
+                }))
+                .setNegativeButton("En el próximo", null)
+                .show();
+    }
+
     // ---------- Vídeos guardados en el móvil ----------
 
     private static final int PICK_VIDEO = 71;
@@ -1709,7 +1786,12 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PICK_VIDEO || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (requestCode == PICK_SUBS) {
+            loadSubs(data.getData());
+            return;
+        }
+        if (requestCode != PICK_VIDEO) return;
         Uri uri = data.getData();
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -1751,6 +1833,7 @@ public class MainActivity extends Activity {
                 Bridge.cancelPreloads();
                 String id = Bridge.registerLocal(getContentResolver(), uri, mime);
                 String base = "http://" + ip + ":" + port;
+                Dlna.subtitleUrl = Bridge.subtitleUrl(base);
                 final Session ses = new Session();
                 ses.target = target;
                 ses.title = title;
@@ -2162,7 +2245,8 @@ public class MainActivity extends Activity {
                 adsAllowed ? "Volver a bloquear anuncios en esta web" : "Quitar bloqueo de anuncios en esta web",
                 "Duplicar pantalla en la tele (opcional)",
                 "Buscar vídeos en ok.ru",
-                "Enviar un vídeo guardado en el móvil"
+                "Enviar un vídeo guardado en el móvil",
+                subsName == null ? "Subtítulos: cargar un archivo .srt o .vtt" : "Quitar subtítulos (" + subsName + ")"
         };
         new AlertDialog.Builder(this)
                 .setItems(items, (d, which) -> {
@@ -2199,6 +2283,9 @@ public class MainActivity extends Activity {
                         askOkru();
                     } else if (which == 9) {
                         pickLocal();
+                    } else if (which == 10) {
+                        if (subsName == null) pickSubs();
+                        else clearSubs();
                     } else if (!page) {
                         toast("Abre primero una web");
                     } else {

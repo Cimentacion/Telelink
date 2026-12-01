@@ -59,6 +59,33 @@ final class Bridge {
 
     private static volatile android.content.ContentResolver resolver;
 
+    // ---------- Subtítulos ----------
+
+    /** El archivo de subtítulos cargado (SRT en UTF-8), o null. Se sirve por /s/x/sub.srt. */
+    static volatile byte[] subtitle;
+
+    static String subtitleUrl(String base) {
+        return subtitle == null ? null : base + "/s/x/sub.srt";
+    }
+
+    /** Las Samsung leen la dirección de los subtítulos de esta cabecera en la respuesta del vídeo. */
+    private static String caption() {
+        String u = Dlna.subtitleUrl;
+        return subtitle == null || u == null ? "" : "CaptionInfo.sec: " + u + "\r\n";
+    }
+
+    private static void serveSub(OutputStream out, boolean headOnly) throws IOException {
+        byte[] data = subtitle;
+        if (data == null) {
+            simple(out, 404, "Not Found");
+            return;
+        }
+        String h = "HTTP/1.1 200 OK\r\nContent-Type: text/srt\r\nContent-Length: " + data.length
+                + "\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n";
+        out.write(h.getBytes(StandardCharsets.US_ASCII));
+        if (!headOnly) out.write(data);
+    }
+
     /** Registra un vídeo del propio móvil; se sirve por /f/<id>/... */
     static String registerLocal(android.content.ContentResolver r, android.net.Uri uri, String type) {
         resolver = r;
@@ -120,7 +147,7 @@ final class Bridge {
                     + "Content-Length: " + (b - a + 1) + "\r\n"
                     + (partial ? "Content-Range: bytes " + a + "-" + b + "/" + total + "\r\n" : "")
                     + "Accept-Ranges: bytes\r\n"
-                    + "transferMode.dlna.org: Streaming\r\n"
+                    + "transferMode.dlna.org: Streaming\r\n" + caption()
                     + "contentFeatures.dlna.org: " + Dlna.SEEKABLE + "\r\n"
                     + "Connection: close\r\n\r\n";
             out.write(h.getBytes(StandardCharsets.US_ASCII));
@@ -442,6 +469,11 @@ final class Bridge {
                 simple(out, 404, "Not Found");
                 return;
             }
+            if (parts[1].equals("s")) {
+                serveSub(out, headOnly);
+                out.flush();
+                return;
+            }
             Item it = ITEMS.get(parts[2]);
             if (it == null) {
                 simple(out, 404, "Not Found");
@@ -535,7 +567,7 @@ final class Bridge {
             String cr = up.getHeaderField("Content-Range");
             if (cr != null) h.append("Content-Range: ").append(cr).append("\r\n");
             h.append("Accept-Ranges: bytes\r\n")
-                    .append("transferMode.dlna.org: Streaming\r\n");
+                    .append("transferMode.dlna.org: Streaming\r\n" + caption());
 
             // Solo se anuncia el salto si la web atiende Range de verdad.
             if (code == 206 || "bytes".equalsIgnoreCase(up.getHeaderField("Accept-Ranges"))) {
@@ -573,7 +605,7 @@ final class Bridge {
         String h = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: " + mediaType(p.type, p.path.toLowerCase(Locale.US)) + "\r\n"
                 + "Content-Length: " + p.data.length + "\r\n"
-                + "transferMode.dlna.org: Streaming\r\n"
+                + "transferMode.dlna.org: Streaming\r\n" + caption()
                 + "Connection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));
         out.write(p.data);
@@ -809,7 +841,7 @@ final class Bridge {
                 + "Content-Length: " + (b - a + 1) + "\r\n"
                 + (partial ? "Content-Range: bytes " + a + "-" + b + "/" + c.total + "\r\n" : "")
                 + "Accept-Ranges: bytes\r\n"
-                + "transferMode.dlna.org: Streaming\r\n"
+                + "transferMode.dlna.org: Streaming\r\n" + caption()
                 + "contentFeatures.dlna.org: " + Dlna.SEEKABLE + "\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));
@@ -988,7 +1020,7 @@ final class Bridge {
         }
         String h = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: video/mpeg\r\n"
-                + "transferMode.dlna.org: Streaming\r\n"
+                + "transferMode.dlna.org: Streaming\r\n" + caption()
                 + "contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(h.getBytes(StandardCharsets.US_ASCII));

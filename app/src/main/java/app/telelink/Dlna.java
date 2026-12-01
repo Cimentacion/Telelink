@@ -363,6 +363,13 @@ final class Dlna {
      */
     static final String SEEKABLE = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
+    /**
+     * Dirección (en el puente del móvil) del archivo de subtítulos que acompaña al próximo vídeo,
+     * o null. No hay una forma única de decírselo a las teles, así que se anuncia de todas las
+     * habituales: recurso text/srt, etiquetas de Samsung (sec) y atributos pv.
+     */
+    static volatile String subtitleUrl;
+
     /** seekable: quien sirve el vídeo atiende Range, así que se anuncia SEEKABLE a la tele. */
     static void play(Context ctx, Device d, String url, String title, String mime, boolean seekable)
             throws IOException {
@@ -372,13 +379,25 @@ final class Dlna {
         }
 
         if (mime == null) mime = mimeFor(url);
+        String sub = subtitleUrl;
+        String subNs = "", subAttr = "", subRes = "";
+        if (sub != null) {
+            String su = escape(sub);
+            subNs = " xmlns:sec=\"http://www.sec.co.kr/\" xmlns:pv=\"http://www.pv.com/pvns/\"";
+            subAttr = " pv:subtitleFileType=\"SRT\" pv:subtitleFileUri=\"" + su + "\"";
+            subRes = "<res protocolInfo=\"http-get:*:text/srt:*\">" + su + "</res>"
+                    + "<sec:CaptionInfoEx sec:type=\"srt\">" + su + "</sec:CaptionInfoEx>"
+                    + "<sec:CaptionInfo sec:type=\"srt\">" + su + "</sec:CaptionInfo>";
+        }
         String didl = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
                 + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
-                + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+                + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"" + subNs + ">"
                 + "<item id=\"0\" parentID=\"-1\" restricted=\"1\">"
                 + "<dc:title>" + escape(title) + "</dc:title>"
                 + "<upnp:class>object.item.videoItem</upnp:class>"
-                + "<res protocolInfo=\"http-get:*:" + mime + ":" + (seekable ? SEEKABLE : "*") + "\">" + escape(url) + "</res>"
+                + "<res protocolInfo=\"http-get:*:" + mime + ":" + (seekable ? SEEKABLE : "*") + "\"" + subAttr + ">"
+                + escape(url) + "</res>"
+                + subRes
                 + "</item></DIDL-Lite>";
 
         String head = "<InstanceID>0</InstanceID><CurrentURI>" + escape(url) + "</CurrentURI>";
