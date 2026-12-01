@@ -45,6 +45,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -98,6 +99,7 @@ public class MainActivity extends Activity {
         volatile boolean framing;
         volatile int offset; // segundo en el que empieza el flujo actual (solo modo compatible)
         boolean hls; // vídeo por trozos: se puede reenviar en modo compatible desde cualquier punto
+        int duration = -1; // segundos, si se sabe (en modo compatible la tele no la conoce)
     }
 
     private volatile Session session; // cada envío nuevo (o un "Parar") cancela la vigilancia del anterior
@@ -1377,6 +1379,8 @@ public class MainActivity extends Activity {
                 ses.pageKey = pageKey;
                 ses.src = url;
                 ses.headers = headers;
+                Bridge.Info known = infos.get(url);
+                if (known != null) ses.duration = known.secs;
                 if (mode == DIRECT) {
                     Dlna.play(MainActivity.this, target, url, title, null, false);
                     ses.how = "directo";
@@ -1553,6 +1557,115 @@ public class MainActivity extends Activity {
             ses.how = "compatible";
             return to;
         }
+    }
+
+    /** Salto a un segundo concreto (barra del mando), con las mismas reglas que jump. */
+    private String jumpTo(Dlna.Device d, int second) throws Exception {
+        Session ses = session;
+        boolean mine = ses != null && ses.target == d;
+        if (mine && "compatible".equals(ses.how)) return restartAt(ses, d, second);
+        try {
+            Dlna.seekTo(this, d, second);
+            return "Saltando a " + clock(Math.max(0, second));
+        } catch (IOException e) {
+            if (!mine || !ses.hls || !String.valueOf(e.getMessage()).contains("UPnP 701")) throw e;
+            String to = restartAt(ses, d, second);
+            ses.how = "compatible";
+            return to;
+        }
+    }
+
+    // ---------- Vídeos guardados en el móvil ----------
+
+    private static final int PICK_VIDEO = 71;
+
+    private void pickLocal() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("video/*");
+            startActivityForResult(i, PICK_VIDEO);
+        } catch (Exception e) {
+            toast("Este móvil no tiene selector de archivos");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != PICK_VIDEO || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        sendLocal(uri);
+    }
+
+    private void sendLocal(final Uri uri) {
+        if (tv == null) {
+            pickTv(() -> sendLocal(uri));
+            return;
+        }
+        final Dlna.Device target = tv;
+        String name = null;
+        try (android.database.Cursor c = getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        final String title = name == null || name.isEmpty() ? "Vídeo del móvil" : name;
+        String t = null;
+        try {
+            t = getContentResolver().getType(uri);
+        } catch (Exception ignored) {
+        }
+        final String mime = t != null && t.startsWith("video/") ? t : "video/mp4";
+        final String ext = mime.contains("matroska") ? ".mkv" : mime.contains("webm") ? ".webm" : ".mp4";
+        final int my = ++sendSeq;
+        startBridgeService();
+        sending = true;
+        status("Enviando a " + target.name + "…");
+
+        new Thread(() -> {
+            try {
+                String ip = Dlna.wifiIp(MainActivity.this);
+                if (ip == null) throw new IOException("El móvil no está en la wifi.");
+                int port = Bridge.start();
+                Bridge.cancelPreloads();
+                String id = Bridge.registerLocal(getContentResolver(), uri, mime);
+                String base = "http://" + ip + ":" + port;
+                final Session ses = new Session();
+                ses.target = target;
+                ses.title = title;
+                ses.pageKey = "local:" + uri;
+                ses.id = id;
+                ses.base = base;
+                ses.how = "archivo del móvil";
+                Dlna.play(MainActivity.this, target, base + "/f/" + id + "/video" + ext, title, mime, true);
+                if (my != sendSeq) return;
+                session = ses;
+                track(ses, my);
+                ui.post(() -> {
+                    if (my != sendSeq) return;
+                    sending = false;
+                    sendLabel();
+                    toast("Reproduciendo en " + target.name + ": " + title);
+                });
+            } catch (final Exception e) {
+                ui.post(() -> {
+                    if (my != sendSeq) return;
+                    sending = false;
+                    sendLabel();
+                    if (isFinishing()) return;
+                    new AlertDialog.Builder(MainActivity.this)
+                            .setTitle("No se ha podido enviar")
+                            .setMessage(String.valueOf(e.getMessage()))
+                            .setPositiveButton("Cerrar", null)
+                            .show();
+                });
+            }
+        }, "telelink-local").start();
     }
 
     private String restartAt(Session ses, Dlna.Device d, int second) throws IOException {
@@ -1932,7 +2045,8 @@ public class MainActivity extends Activity {
                 "Guardar clip de esta página",
                 adsAllowed ? "Volver a bloquear anuncios en esta web" : "Quitar bloqueo de anuncios en esta web",
                 "Duplicar pantalla en la tele (opcional)",
-                "Buscar vídeos en ok.ru"
+                "Buscar vídeos en ok.ru",
+                "Enviar un vídeo guardado en el móvil"
         };
         new AlertDialog.Builder(this)
                 .setItems(items, (d, which) -> {
@@ -1967,6 +2081,8 @@ public class MainActivity extends Activity {
                         mirror();
                     } else if (which == 8) {
                         askOkru();
+                    } else if (which == 9) {
+                        pickLocal();
                     } else if (!page) {
                         toast("Abre primero una web");
                     } else {
@@ -2097,6 +2213,71 @@ public class MainActivity extends Activity {
         diag.setText("Peticiones de la tele al móvil: " + Bridge.hits.get()
                 + (err == null || err.isEmpty() ? "" : "\nÚltimo error: " + err));
 
+        // Barra de progreso: muestra por dónde va la tele y deja saltar a cualquier punto.
+        final TextView when = new TextView(this);
+        when.setPadding(dp(4), dp(4), dp(4), 0);
+        when.setTextSize(13);
+        when.setTextColor(MUTED);
+        when.setText("–:–");
+        final SeekBar seek = new SeekBar(this);
+        seek.setEnabled(false);
+        final boolean[] open = {true}, dragging = {false};
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
+                if (fromUser) when.setText(clock(p) + " / " + clock(sb.getMax()));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+                dragging[0] = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                final int to = sb.getProgress();
+                dragging[0] = false;
+                control(d -> jumpTo(d, to));
+            }
+        });
+        final Dlna.Device watched = tv;
+        if (watched != null) {
+            new Thread(() -> {
+                while (open[0]) {
+                    try {
+                        int[] t = Dlna.times(MainActivity.this, watched);
+                        Session ses = session;
+                        int pos = t[0], dur = t[1];
+                        if (ses != null && ses.target == watched && "compatible".equals(ses.how)) {
+                            pos += ses.offset;
+                            dur = ses.duration;
+                        }
+                        final int fp = pos, fd = dur;
+                        ui.post(() -> {
+                            if (!open[0] || dragging[0]) return;
+                            if (fd > 0) {
+                                seek.setEnabled(true);
+                                seek.setMax(fd);
+                                seek.setProgress(Math.min(fp, fd));
+                                when.setText(clock(fp) + " / " + clock(fd));
+                            } else {
+                                seek.setEnabled(false);
+                                when.setText(clock(fp));
+                            }
+                        });
+                    } catch (Exception ignored) {
+                    }
+                    try {
+                        Thread.sleep(2000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                }
+            }, "telelink-remote").start();
+        }
+
+        box.addView(when);
+        box.addView(seek);
         box.addView(r1);
         box.addView(r2);
         box.addView(r3);
@@ -2104,6 +2285,7 @@ public class MainActivity extends Activity {
 
         new AlertDialog.Builder(this)
                 .setTitle(tv == null ? "Mando (sin tele)" : "Mando · " + tv.name)
+                .setOnDismissListener(d -> open[0] = false)
                 .setView(box)
                 .setNeutralButton("Cambiar de tele", (d, w) -> pickTv(null))
                 .setPositiveButton("Cerrar", null)

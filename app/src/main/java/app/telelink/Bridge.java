@@ -51,6 +51,93 @@ final class Bridge {
         // Trozo de una lista HLS del modo puente: se sirve desde la descarga por adelantado.
         volatile Prefetch group;
         int index;
+
+        // Vídeo guardado en el móvil: se lee del almacenamiento en vez de pedirlo a una web.
+        android.net.Uri local;
+        String type;
+    }
+
+    private static volatile android.content.ContentResolver resolver;
+
+    /** Registra un vídeo del propio móvil; se sirve por /f/<id>/... */
+    static String registerLocal(android.content.ContentResolver r, android.net.Uri uri, String type) {
+        resolver = r;
+        String id = register(uri.toString(), new HashMap<String, String>());
+        Item it = ITEMS.get(id);
+        it.local = uri;
+        it.type = type;
+        return id;
+    }
+
+    private static void serveLocal(Item it, String range, OutputStream out, boolean headOnly) throws IOException {
+        android.content.ContentResolver r = resolver;
+        if (r == null || it.local == null) {
+            simple(out, 404, "Not Found");
+            return;
+        }
+        try (android.os.ParcelFileDescriptor pfd = r.openFileDescriptor(it.local, "r")) {
+            if (pfd == null) {
+                simple(out, 404, "Not Found");
+                return;
+            }
+            long total = pfd.getStatSize();
+            String type = it.type == null ? "video/mp4" : it.type;
+            java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor());
+            if (total <= 0) {
+                // Origen que no dice su tamaño: se manda de corrido, sin saltos.
+                String h = "HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\n"
+                        + "transferMode.dlna.org: Streaming\r\nConnection: close\r\n\r\n";
+                out.write(h.getBytes(StandardCharsets.US_ASCII));
+                if (!headOnly) copy(in, out);
+                return;
+            }
+            long a = 0, b = total - 1;
+            boolean partial = false;
+            if (range != null && range.startsWith("bytes=")) {
+                try {
+                    String spec = range.substring(6).split(",")[0].trim();
+                    int dash = spec.indexOf('-');
+                    String from = spec.substring(0, dash).trim(), to = spec.substring(dash + 1).trim();
+                    if (from.isEmpty()) {
+                        a = Math.max(0, total - Long.parseLong(to));
+                    } else {
+                        a = Long.parseLong(from);
+                        if (!to.isEmpty()) b = Math.min(b, Long.parseLong(to));
+                    }
+                    partial = true;
+                } catch (Exception e) {
+                    a = 0;
+                    b = total - 1;
+                    partial = false;
+                }
+            }
+            if (a < 0 || a >= total || b < a) {
+                simple(out, 416, "Range Not Satisfiable");
+                return;
+            }
+            String h = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\n"
+                    + "Content-Type: " + type + "\r\n"
+                    + "Content-Length: " + (b - a + 1) + "\r\n"
+                    + (partial ? "Content-Range: bytes " + a + "-" + b + "/" + total + "\r\n" : "")
+                    + "Accept-Ranges: bytes\r\n"
+                    + "transferMode.dlna.org: Streaming\r\n"
+                    + "contentFeatures.dlna.org: " + Dlna.SEEKABLE + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(h.getBytes(StandardCharsets.US_ASCII));
+            if (headOnly) return;
+            in.getChannel().position(a);
+            byte[] buf = new byte[65536];
+            long left = b - a + 1;
+            while (left > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n <= 0) break;
+                out.write(buf, 0, n);
+                left -= n;
+            }
+        } catch (SecurityException | java.io.FileNotFoundException e) {
+            lastError = "No se puede leer el vídeo del móvil: " + e.getMessage();
+            throw new IOException(lastError);
+        }
     }
 
     /** Lo que pesa o dura un vídeo detectado, para distinguir el bueno de los anuncios. */
@@ -371,6 +458,9 @@ final class Bridge {
                     } catch (NumberFormatException ignored) {
                     }
                     serveTs(it, out, headOnly, from);
+                }
+                else if (parts[1].equals("f")) {
+                    serveLocal(it, rh.get("range"), out, headOnly);
                 }
                 else if (parts[1].equals("c") && CACHES.get(parts[2]) != null) {
                     serveCached(it, CACHES.get(parts[2]), base, rh.get("range"), out, headOnly);

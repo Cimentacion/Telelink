@@ -472,6 +472,21 @@ final class Dlna {
         return parseTime(tag(r, "RelTime"));
     }
 
+    /** {segundo actual, duración total}; la duración es 0 si la tele no la sabe. */
+    static int[] times(Context ctx, Device d) throws IOException {
+        String r = soap(ctx, d.avControl, AVT, "GetPositionInfo", "<InstanceID>0</InstanceID>");
+        int pos = 0, dur = 0;
+        try {
+            pos = parseTime(tag(r, "RelTime"));
+        } catch (Exception ignored) {
+        }
+        try {
+            dur = parseTime(tag(r, "TrackDuration"));
+        } catch (Exception ignored) {
+        }
+        return new int[]{Math.max(0, pos), Math.max(0, dur)};
+    }
+
     static void resume(Context ctx, Device d) throws IOException {
         soap(ctx, d.avControl, AVT, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
     }
