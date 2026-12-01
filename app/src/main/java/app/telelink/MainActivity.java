@@ -801,6 +801,7 @@ public class MainActivity extends Activity {
                     view.evaluateJavascript(COMPAT_JS, null); // por si el móvil no admite inyectar al inicio
                     ui.postDelayed(() -> snap(), 2500);
                     ui.postDelayed(() -> findVideos(), 2000);
+                    ui.postDelayed(() -> findNext(), 2500);
                     ui.postDelayed(() -> findVideos(), 6000);
                     final String at = url;
                     ui.postDelayed(() -> zoomCaptcha(at), 1200);
@@ -877,6 +878,7 @@ public class MainActivity extends Activity {
             url = "https://duckduckgo.com/?q=" + Uri.encode(t);
         }
         grabNow();
+        autoSendUntil = 0;
         // Navegación pedida por el usuario: el candado se quita para no bloquearla.
         setLock(null);
         currentPage = url; // desde ya deja de contar como portada (evita reabrir en cada redirección)
@@ -1018,6 +1020,112 @@ public class MainActivity extends Activity {
             + "add(JSON.parse(e.getAttribute('data-video')).videoSrc);}catch(x){}});}catch(e){}"
             + "return JSON.stringify(out.slice(0,12));})()";
 
+    // ---------- Siguiente capítulo ----------
+
+    /**
+     * Busca en la página el enlace al capítulo siguiente: un enlace que diga "siguiente"/"next",
+     * o uno cuya dirección sea la actual con el número sumado en uno. Si no hay enlace pero la
+     * dirección parece de capítulo, propone esa dirección sumada (sin confirmar).
+     */
+    private static final String NEXT_JS = "(function(){try{var here=location.href.split('#')[0];"
+            + "function abs(h){try{return new URL(h,location.href).href.split('#')[0];}catch(e){return '';}}"
+            + "var m=location.pathname.match(/^(.*?)(\\d+)(\\D*)$/),guess='';"
+            + "if(m){var n=String(parseInt(m[2],10)+1);while(n.length<m[2].length)n='0'+n;"
+            + "guess=location.origin+m[1]+n+m[3]+location.search;}"
+            + "var best='',score=0,l=document.querySelector('link[rel=next],a[rel=next]');"
+            + "if(l&&l.getAttribute('href')){best=abs(l.getAttribute('href'));score=4;}"
+            + "var as=document.querySelectorAll('a[href]');"
+            + "for(var i=0;i<as.length&&i<3000;i++){var a=as[i],h=abs(a.getAttribute('href'));"
+            + "if(!h||h===here||!/^https?:/.test(h))continue;"
+            + "var t=((a.textContent||'')+' '+(a.title||'')+' '+(a.getAttribute('aria-label')||'')+' '"
+            + "+(typeof a.className==='string'?a.className:'')+' '+(a.id||'')).toLowerCase();"
+            + "var s=0;if(h===guess)s+=6;if(/siguiente|next|pr[o\u00f3]ximo/.test(t))s+=4;"
+            + "if(/cap[i\u00ed]tulo|episod/.test(t))s+=1;if(/anterior|prev/.test(t))s-=6;"
+            + "if(a.host!==location.host)s-=3;if(s>score){score=s;best=h;}}"
+            + "if(score<4)best='';"
+            + "if(!best&&guess&&/cap|episod|ep[-_]|\\dx\\d|\\/\\d+\\/?$/i.test(location.pathname))best=guess;"
+            + "return best;}catch(e){return '';}})()";
+
+    private final Map<String, String> nextByPage = new HashMap<>();
+    private long autoSendUntil;      // tras abrir el siguiente capítulo: enviar solo en cuanto haya vídeo
+    private boolean autoCheckQueued;
+    private String pendingNext;      // capítulo terminado con la app en segundo plano: preguntar al volver
+
+    private void findNext() {
+        final String url = currentPage;
+        if (!url.startsWith("http")) return;
+        try {
+            web.evaluateJavascript(NEXT_JS, v -> {
+                try {
+                    String next = v == null ? "" : new JSONArray("[" + v + "]").optString(0);
+                    if (next.startsWith("http") && !next.equals(url)) {
+                        if (nextByPage.size() > 60) nextByPage.clear();
+                        nextByPage.put(url, next);
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String nextFor(String page) {
+        String next = page == null ? null : nextByPage.get(page);
+        return next != null ? next : nextByPage.get(currentPage);
+    }
+
+    /** Abre el capítulo siguiente y lo envía a la tele en cuanto la página suelte el vídeo. */
+    private void nextEpisode(String from) {
+        String next = nextFor(from);
+        if (next == null) {
+            toast("No encuentro el enlace al siguiente capítulo en esa página");
+            return;
+        }
+        go(next);
+        autoSendUntil = System.currentTimeMillis() + 120000;
+        toast("Abriendo el siguiente capítulo. Dale al play y se enviará solo.");
+    }
+
+    private void maybeAutoSend() {
+        if (autoSendUntil == 0 || autoCheckQueued) return;
+        if (System.currentTimeMillis() > autoSendUntil) {
+            autoSendUntil = 0;
+            return;
+        }
+        autoCheckQueued = true;
+        // Unos segundos de margen para que salgan todos los vídeos y se puedan comparar.
+        ui.postDelayed(() -> {
+            autoCheckQueued = false;
+            if (autoSendUntil == 0 || System.currentTimeMillis() > autoSendUntil || sending || videos.isEmpty()) return;
+            withInfos(() -> {
+                if (autoSendUntil == 0 || sending) return;
+                String url = bestVideo();
+                Bridge.Info i = url == null ? null : infos.get(url);
+                boolean real = i != null && i.code < 400
+                        && (i.hls ? i.secs >= 180 : i.bytes >= 30L * 1024 * 1024);
+                if (!real) return; // todavía solo hay rellenos: se espera a otro vídeo
+                autoSendUntil = 0;
+                toast("Enviando el siguiente capítulo…");
+                send(url, AUTO);
+            });
+        }, 3500);
+    }
+
+    private void offerNext(final String from) {
+        if (nextFor(from) == null) return;
+        if (!resumed || isFinishing()) {
+            pendingNext = from;
+            return;
+        }
+        pendingNext = null;
+        new AlertDialog.Builder(this)
+                .setTitle("Capítulo terminado")
+                .setMessage("¿Abrir el siguiente?")
+                .setPositiveButton("Siguiente capítulo", (d, w) -> nextEpisode(from))
+                .setNegativeButton("No", null)
+                .show();
+    }
+
     private void findVideos() {
         final String url = currentPage;
         if (!url.startsWith("http")) return;
@@ -1043,6 +1151,7 @@ public class MainActivity extends Activity {
                 videos.add(url);
                 refreshVideos();
                 measure(url);
+                maybeAutoSend();
             }
         });
     }
@@ -1514,7 +1623,7 @@ public class MainActivity extends Activity {
     private void track(final Session ses, final int my) {
         new Thread(() -> {
             final SharedPreferences resume = getSharedPreferences("resume", MODE_PRIVATE);
-            int stopped = 0, saves = 0;
+            int stopped = 0, saves = 0, seen = 0;
             while (my == sendSeq && stopped < 4) {
                 try {
                     Thread.sleep(15000);
@@ -1527,6 +1636,7 @@ public class MainActivity extends Activity {
                     if (st.equals("PLAYING") || st.equals("PAUSED_PLAYBACK")) {
                         stopped = 0;
                         int pos = Dlna.position(MainActivity.this, ses.target) + ses.offset;
+                        seen = Math.max(seen, pos);
                         if (pos >= 60 && ses.pageKey != null && ses.pageKey.startsWith("http")) {
                             resume.edit().putInt(ses.pageKey, pos).apply();
                             if (saves++ % 4 == 0) frameThumb(ses, pos); // un fotograma por minuto
@@ -1536,6 +1646,12 @@ public class MainActivity extends Activity {
                     }
                 } catch (IOException ignored) {
                 }
+            }
+            // La tele ha parado sola tras ver (casi) todo: se ofrece el capítulo siguiente.
+            boolean watched = ses.duration > 0 ? seen >= ses.duration * 0.85 : seen >= 600;
+            if (my == sendSeq && stopped >= 4 && watched) {
+                final String from = ses.pageKey;
+                ui.post(() -> offerNext(from));
             }
         }, "telelink-track").start();
     }
@@ -2203,6 +2319,14 @@ public class MainActivity extends Activity {
             Dlna.stop(this, d);
             return "Parado";
         });
+        final AlertDialog[] dlg = {null};
+        Button nextBtn = bar("Siguiente capítulo");
+        nextBtn.setOnClickListener(v -> {
+            if (dlg[0] != null) dlg[0].dismiss();
+            Session ses = session;
+            nextEpisode(ses == null ? currentPage : ses.pageKey);
+        });
+        r3.addView(nextBtn, cell(0, dp(54), 1, 4));
 
         // Diagnóstico: si la tele no pide nada al móvil, el contador se queda en 0.
         TextView diag = new TextView(this);
@@ -2283,7 +2407,7 @@ public class MainActivity extends Activity {
         box.addView(r3);
         box.addView(diag);
 
-        new AlertDialog.Builder(this)
+        dlg[0] = new AlertDialog.Builder(this)
                 .setTitle(tv == null ? "Mando (sin tele)" : "Mando · " + tv.name)
                 .setOnDismissListener(d -> open[0] = false)
                 .setView(box)
@@ -2349,6 +2473,11 @@ public class MainActivity extends Activity {
         resumed = true;
         ui.removeCallbacks(snapTick);
         ui.postDelayed(snapTick, 10000);
+        if (pendingNext != null) {
+            final String from = pendingNext;
+            pendingNext = null;
+            ui.postDelayed(() -> offerNext(from), 400);
+        }
     }
 
     @Override
