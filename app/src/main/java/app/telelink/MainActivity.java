@@ -650,8 +650,24 @@ public class MainActivity extends Activity {
                 toast("Dale primero al play en la página");
                 return;
             }
+            autoPickUrl = url;
+            failedSend.clear();
             send(url, AUTO);
         });
+    }
+
+    // Envío con el botón verde: si la web rechaza el vídeo elegido, se prueba con los demás de la lista.
+    private String autoPickUrl;
+    private final Set<String> failedSend = new HashSet<>();
+
+    private String altVideo() {
+        for (String v : ranked()) {
+            if (failedSend.contains(v)) continue;
+            Bridge.Info i = infos.get(v);
+            if (i != null && i.code >= 400) continue;
+            return v;
+        }
+        return null;
     }
 
     // ---------- Navegador ----------
@@ -1508,8 +1524,34 @@ public class MainActivity extends Activity {
                                 + "Recarga la página, dale al play otra vez y vuelve a enviarlo.");
                     }
                     if (p.code >= 400) {
-                        throw new IOException("La web no entrega este vídeo (HTTP " + p.code + "). "
-                                + "Recarga la página, dale al play otra vez y vuelve a enviarlo.");
+                        final String why = "HTTP " + p.code
+                                + (p.server == null || p.server.isEmpty() ? "" : ", responde " + p.server);
+                        String host = Uri.parse(url).getHost();
+                        final String what = (p.hls || url.contains(".m3u8") ? "streaming" : "archivo")
+                                + " de " + (host == null ? "?" : host);
+                        ui.post(() -> {
+                            if (my != sendSeq) return;
+                            failedSend.add(url);
+                            String alt = url.equals(autoPickUrl) && mode == AUTO ? altVideo() : null;
+                            if (alt != null) {
+                                // El elegido no vale: se prueba con el siguiente de la lista.
+                                autoPickUrl = alt;
+                                send(alt, mode, startAt);
+                                return;
+                            }
+                            sending = false;
+                            sendLabel();
+                            if (isFinishing()) return;
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("No se ha podido enviar")
+                                    .setMessage("La web rechaza al móvil cuando pide el vídeo para la tele (" + why
+                                            + ").\n\nÚltimo probado: " + what + ". Vídeos probados: "
+                                            + failedSend.size() + " de " + videos.size() + ".")
+                                    .setPositiveButton("Probar otro modo", (d, w) -> chooseMode(url))
+                                    .setNegativeButton("Cerrar", null)
+                                    .show();
+                        });
+                        return;
                     }
                     String base = "http://" + ip + ":" + port;
                     Dlna.subtitleUrl = Bridge.subtitleUrl(base);

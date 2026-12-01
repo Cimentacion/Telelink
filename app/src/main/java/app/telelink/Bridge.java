@@ -230,6 +230,7 @@ final class Bridge {
         int code;
         boolean hls;
         String type;
+        String server; // quién ha contestado (cabecera Server), para diagnosticar rechazos
     }
 
     private static final Map<String, Item> ITEMS = new ConcurrentHashMap<>();
@@ -385,6 +386,8 @@ final class Bridge {
         try {
             p.code = c.getResponseCode();
             p.type = c.getContentType();
+            p.server = c.getHeaderField("Server");
+            if (c.getHeaderField("cf-mitigated") != null) p.server = "cloudflare (" + c.getHeaderField("cf-mitigated") + ")";
             String path = c.getURL().getPath() == null ? "" : c.getURL().getPath().toLowerCase(Locale.US);
             boolean byName = path.endsWith(".m3u8")
                     || (p.type != null && p.type.toLowerCase(Locale.US).contains("mpegurl"));
