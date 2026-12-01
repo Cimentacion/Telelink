@@ -1384,6 +1384,39 @@ public class MainActivity extends Activity {
         }
         if (!referer && currentPage.startsWith("http")) h.put("Referer", currentPage);
         if (!agent && !userAgent.isEmpty()) h.put("User-Agent", userAgent);
+        // El streaming por trozos lo pide el reproductor de la página con una petición "entre webs",
+        // que lleva cabeceras que aquí no llegan (Origin y compañía). Hay servidores que sin ellas
+        // contestan 403, así que se añaden las mismas que mandaría el navegador.
+        if (url.toLowerCase(Locale.US).contains(".m3u8")) {
+            boolean origin = false, accept = false, lang = false, fetch = false;
+            String from = null;
+            for (Map.Entry<String, String> e : h.entrySet()) {
+                String k = e.getKey().toLowerCase(Locale.US);
+                if (k.equals("origin")) origin = true;
+                if (k.equals("accept")) accept = true;
+                if (k.equals("accept-language")) lang = true;
+                if (k.startsWith("sec-fetch-")) fetch = true;
+                if (k.equals("referer")) from = e.getValue();
+            }
+            try {
+                Uri page = Uri.parse(from == null ? currentPage : from);
+                Uri video = Uri.parse(url);
+                String pageOrigin = page.getScheme() + "://" + page.getAuthority();
+                boolean cross = page.getAuthority() != null && !page.getAuthority().equalsIgnoreCase(video.getAuthority());
+                if (!origin && cross && page.getScheme() != null) h.put("Origin", pageOrigin);
+                if (!fetch && cross) {
+                    h.put("Sec-Fetch-Dest", "empty");
+                    h.put("Sec-Fetch-Mode", "cors");
+                    h.put("Sec-Fetch-Site", "cross-site");
+                }
+            } catch (Exception ignored) {
+            }
+            if (!accept) h.put("Accept", "*/*");
+            if (!lang) {
+                Locale l = Locale.getDefault();
+                h.put("Accept-Language", l.getLanguage() + "-" + l.getCountry() + "," + l.getLanguage() + ";q=0.9,en;q=0.8");
+            }
+        }
         return h;
     }
 
@@ -1524,8 +1557,15 @@ public class MainActivity extends Activity {
                                 + "Recarga la página, dale al play otra vez y vuelve a enviarlo.");
                     }
                     if (p.code >= 400) {
+                        StringBuilder sent = new StringBuilder();
+                        for (String k : new java.util.TreeSet<>(headers.keySet())) {
+                            if (sent.length() > 0) sent.append(", ");
+                            sent.append(k);
+                        }
                         final String why = "HTTP " + p.code
-                                + (p.server == null || p.server.isEmpty() ? "" : ", responde " + p.server);
+                                + (p.server == null || p.server.isEmpty() ? "" : ", responde " + p.server)
+                                + (p.body.isEmpty() ? "" : ": «" + p.body + "»")
+                                + ". Cabeceras enviadas: " + sent;
                         String host = Uri.parse(url).getHost();
                         final String what = (p.hls || url.contains(".m3u8") ? "streaming" : "archivo")
                                 + " de " + (host == null ? "?" : host);

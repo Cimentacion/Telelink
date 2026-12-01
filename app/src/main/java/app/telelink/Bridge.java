@@ -231,6 +231,7 @@ final class Bridge {
         boolean hls;
         String type;
         String server; // quién ha contestado (cabecera Server), para diagnosticar rechazos
+        String body = ""; // principio de la respuesta de error, para diagnosticar
     }
 
     private static final Map<String, Item> ITEMS = new ConcurrentHashMap<>();
@@ -381,7 +382,10 @@ final class Bridge {
     static Probe probe(String id) throws IOException {
         Item it = ITEMS.get(id);
         if (it == null) throw new IOException("vídeo no registrado");
-        HttpURLConnection c = open(it, it.url, "bytes=0-2047");
+        // Las listas de streaming se piden enteras, como hace el reproductor de la página;
+        // solo a los archivos se les pide un trocito.
+        boolean list = it.url.toLowerCase(Locale.US).contains(".m3u8");
+        HttpURLConnection c = open(it, it.url, list ? null : "bytes=0-2047");
         Probe p = new Probe();
         try {
             p.code = c.getResponseCode();
@@ -392,6 +396,19 @@ final class Bridge {
             boolean byName = path.endsWith(".m3u8")
                     || (p.type != null && p.type.toLowerCase(Locale.US).contains("mpegurl"));
             boolean byBody = false;
+            if (p.code >= 400) {
+                try (InputStream err = c.getErrorStream()) {
+                    if (err != null) {
+                        byte[] b = new byte[160];
+                        int n = err.read(b);
+                        if (n > 0) {
+                            p.body = new String(b, 0, n, StandardCharsets.UTF_8)
+                                    .replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim();
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             if (p.code < 400) {
                 byte[] head = new byte[7];
                 InputStream in = c.getInputStream();
