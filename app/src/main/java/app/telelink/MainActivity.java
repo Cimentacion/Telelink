@@ -481,6 +481,8 @@ public class MainActivity extends Activity {
                     .show();
         } else if ("okru".equals(u.getHost())) {
             searchOkru(u.getQueryParameter("q"));
+        } else if ("local".equals(u.getHost())) {
+            pickLocal();
         } else if ("remove".equals(u.getHost())) {
             String target = u.getQueryParameter("u");
             JSONArray a = loadList("history");
@@ -526,7 +528,9 @@ public class MainActivity extends Activity {
                 .append("<li>Controla la peli desde <b>Mando</b>.</li></ol>")
                 .append("<form class='s' action='telelink://okru' method='get'>")
                 .append("<input name='q' placeholder='Buscar vídeos en ok.ru' autocomplete='off'>")
-                .append("<button>Buscar</button></form>");
+                .append("<button>Buscar</button></form>")
+                .append("<a class='c' style='margin-top:10px' href='telelink://local'><b>Películas del móvil</b>")
+                .append("<span>Elige un vídeo guardado en el móvil y mándalo a la tele</span></a>");
         cards(h, "Favoritos", "favorites", 12, false);
         cards(h, "Recientes", "history", 6, true);
         h.append("</body></html>");
